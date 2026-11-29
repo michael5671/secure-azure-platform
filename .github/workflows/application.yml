@@ -1,0 +1,132 @@
+name: Application CI and CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - '.github/workflows/application.yml'
+      - '.gitleaksignore'
+  workflow_dispatch:
+    inputs:
+      publish_only:
+        description: Publish the first image without updating Container Apps
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: Application checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan Git history for secrets
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo --gitleaks-ignore-path /repo/.gitleaksignore --redact=100 --no-banner
+      - uses: actions/setup-java@v4.7.0
+        with:
+          distribution: temurin
+          java-version: '21.0.12'
+      - name: Build and test Java
+        run: mvn -B -ntp -f app/pom.xml clean verify
+      - name: Build the release image
+        run: docker build --build-arg "APP_VERSION=$GITHUB_SHA" --tag "product-catalog:$GITHUB_SHA" app
+      - name: Trivy vulnerability gate
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c image --scanners vuln --severity HIGH,CRITICAL \
+            --exit-code 1 "product-catalog:$GITHUB_SHA"
+      - name: Save the scanned image
+        if: github.ref == 'refs/heads/main' && vars.APP_AZURE_ENABLED == 'true'
+        run: docker save --output "$RUNNER_TEMP/catalog.tar" "product-catalog:$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4.6.2
+        if: github.ref == 'refs/heads/main' && vars.APP_AZURE_ENABLED == 'true'
+        with:
+          name: catalog-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/catalog.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && vars.APP_AZURE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: app-dev
+    concurrency:
+      group: azure-dev-deployment
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_CORE_OUTPUT: none
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+      APP_RESOURCE_GROUP: ${{ vars.APP_RESOURCE_GROUP }}
+      APP_NAME: ${{ vars.APP_NAME }}
+      PUBLISH_ONLY: ${{ inputs.publish_only || false }}
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: catalog-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - name: Verify commit still matches main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          test "$current" = "$GITHUB_SHA"
+      - uses: azure/login@v3.0.2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Publish the scanned image
+        id: publish
+        run: |
+          : "${ACR_NAME:?Missing registry name}"
+          [[ "$ACR_LOGIN_SERVER" =~ ^[a-z0-9]+\.azurecr\.io$ ]]
+          docker load --input "$RUNNER_TEMP/catalog.tar"
+          az acr login --name "$ACR_NAME" --only-show-errors
+          repository="$ACR_LOGIN_SERVER/product-catalog"
+          image="$repository:$GITHUB_SHA"
+          docker tag "product-catalog:$GITHUB_SHA" "$image"
+          docker push "$image"
+          digest_ref=$(docker image inspect "$image" | jq -er --arg prefix "$repository@" '
+            [.[0].RepoDigests[] | select(startswith($prefix))] | first')
+          [[ "${digest_ref#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'image=%s\n' "$digest_ref" >> "$GITHUB_OUTPUT"
+          printf 'Published image: `%s`\n' "$digest_ref" >> "$GITHUB_STEP_SUMMARY"
+      - name: Deploy by digest and verify the release
+        if: env.PUBLISH_ONLY != 'true'
+        env:
+          IMAGE: ${{ steps.publish.outputs.image }}
+        run: |
+          : "${APP_RESOURCE_GROUP:?Missing app resource group}"
+          : "${APP_NAME:?Missing app name}"
+          az containerapp update --name "$APP_NAME" --resource-group "$APP_RESOURCE_GROUP" \
+            --container-name catalog --image "$IMAGE" --only-show-errors
+          host=$(az containerapp show --name "$APP_NAME" --resource-group "$APP_RESOURCE_GROUP" \
+            --query properties.configuration.ingress.fqdn -o tsv --only-show-errors)
+          test -n "$host"
+          for attempt in {1..30}; do
+            if curl -fsS --max-time 10 "https://$host/actuator/health/readiness" | jq -e '.status == "UP"' >/dev/null &&
+               curl -fsS --max-time 10 "https://$host/api/version" | jq -e --arg sha "$GITHUB_SHA" '.version == $sha' >/dev/null &&
+               curl -fsS --max-time 10 "https://$host/api/products" | jq -e 'type == "array" and length > 0' >/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The deployed version did not pass the smoke test."
+          exit 1

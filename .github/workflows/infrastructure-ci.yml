@@ -1,0 +1,181 @@
+name: Infrastructure CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: infrastructure-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      infrastructure: ${{ steps.paths.outputs.infrastructure }}
+      dev: ${{ steps.paths.outputs.dev }}
+    steps:
+      - id: paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/pr-paths"
+          total=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.changed_files')
+          # GitHub caps the files endpoint at 3000 entries.
+          if (( total >= 3000 )); then
+            echo "::error::Too many changed files to classify this PR safely."
+            exit 1
+          fi
+          if grep -Eq '^(infrastructure/|\.github/(scripts/|workflows/infrastructure-))' "$RUNNER_TEMP/pr-paths"; then
+            echo 'infrastructure=true' >> "$GITHUB_OUTPUT"
+          fi
+          if grep -q '^infrastructure/environments/dev/' "$RUNNER_TEMP/pr-paths"; then
+            echo 'dev=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  validate:
+    needs: changes
+    if: needs.changes.outputs.infrastructure == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3.1.2
+        with:
+          terraform_version: 1.14.9
+          terraform_wrapper: false
+      - name: Format, initialize, validate and test
+        run: |
+          terraform fmt -check -recursive infrastructure
+          for root in infrastructure/bootstrap infrastructure/environments/dev; do
+            terraform -chdir="$root" init -backend=false -input=false -lockfile=readonly
+            terraform -chdir="$root" validate -no-color
+            terraform -chdir="$root" test -no-color
+          done
+      - name: Checkov policy gate
+        run: bash .github/scripts/checkov.sh
+
+  plan:
+    name: Plan trusted PR revision
+    needs: [changes, validate]
+    if: >-
+      needs.changes.outputs.dev == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.INFRA_AZURE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: infra-pr-plan
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    outputs:
+      counts: ${{ steps.plan.outputs.counts }}
+    steps:
+      - name: Verify recorded GitHub approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e --arg environment "infra-pr-plan" 'any(.[]; .state == "approved" and any(.environments[]; .name == $environment))' >/dev/null; then
+            echo "::error::No GitHub approval recorded for infra-pr-plan."
+            exit 1
+          fi
+      - uses: actions/checkout@v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3.1.2
+        with:
+          terraform_version: 1.14.9
+          terraform_wrapper: false
+      - id: plan
+        name: Create read-only preview
+        working-directory: infrastructure/environments/dev
+        env:
+          ARM_USE_OIDC: 'true'
+          ARM_USE_CLI: 'false'
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          TF_STATE_ACCOUNT: ${{ vars.TF_STATE_ACCOUNT }}
+          TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+          TF_DEV_INPUTS: ${{ vars.TF_DEV_INPUTS }}
+        run: |
+          umask 077
+          test -n "$TF_DEV_INPUTS"
+          printf '%s\n' "$TF_DEV_INPUTS" > ci.auto.tfvars.json
+          plan_dir=$(mktemp -d)
+          trap 'rm -rf "$plan_dir"; rm -f ci.auto.tfvars.json' EXIT
+          summary=$(bash "$GITHUB_WORKSPACE/.github/scripts/terraform-plan.sh" plan "$plan_dir/preview.tfplan")
+          counts=$(jq -ce . <<< "$summary")
+          printf 'counts=%s\n' "$counts" >> "$GITHUB_OUTPUT"
+
+  summary:
+    name: Publish sanitized plan summary
+    needs: [changes, validate, plan]
+    if: >-
+      !cancelled() &&
+      needs.changes.outputs.dev == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          COUNTS: ${{ needs.plan.outputs.counts }}
+        run: |
+          if [[ "$PLAN_RESULT" == success ]]; then
+            read -r create update replace delete < <(
+              jq -er '[.create, .update, .replace, .delete] |
+                select(all(.[]; type == "number" and . >= 0 and floor == .)) | @tsv' <<< "$COUNTS"
+            )
+            message="Create: $create, update: $update, replace: $replace, delete: $delete."
+          else
+            message="No plan summary is available."
+          fi
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --edit-last --create-if-none \
+            --body "### Terraform PR preview
+
+          Tested merge commit: $GITHUB_SHA
+          PR head: $PR_HEAD
+          Plan status: $PLAN_RESULT
+
+          $message"
+
+  required:
+    name: Infrastructure checks
+    needs: [changes, validate, plan, summary]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          INFRA_CHANGED: ${{ needs.changes.outputs.infrastructure }}
+          DEV_CHANGED: ${{ needs.changes.outputs.dev }}
+          VALIDATION: ${{ needs.validate.result }}
+          PLAN: ${{ needs.plan.result }}
+          SUMMARY: ${{ needs.summary.result }}
+        run: |
+          test "$CHANGES_RESULT" = success
+          if [[ "$INFRA_CHANGED" == true ]]; then
+            test "$VALIDATION" = success
+          fi
+          if [[ "$DEV_CHANGED" == true ]]; then
+            test "$PLAN" = success && test "$SUMMARY" = success
+          fi

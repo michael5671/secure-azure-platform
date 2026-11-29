@@ -1,0 +1,144 @@
+name: Infrastructure CD
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'infrastructure/environments/dev/**'
+
+permissions: {}
+
+concurrency:
+  group: azure-dev-deployment
+  cancel-in-progress: false
+
+env:
+  TF_STATE_ACCOUNT: ${{ vars.TF_STATE_ACCOUNT }}
+  TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+  TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+  TF_PLAN_CONTAINER: ${{ vars.TF_PLAN_CONTAINER }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: 'true'
+  ARM_USE_CLI: 'false'
+  AZURE_CORE_OUTPUT: none
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main' && vars.INFRA_AZURE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          persist-credentials: false
+      - name: Checkov policy gate on merged code
+        run: bash .github/scripts/checkov.sh
+
+  plan:
+    needs: validate
+    runs-on: ubuntu-24.04
+    environment: infra-cd-plan
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      blob: ${{ steps.plan.outputs.blob }}
+      checksum: ${{ steps.plan.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3.1.2
+        with:
+          terraform_version: 1.14.9
+          terraform_wrapper: false
+      - uses: azure/login@v3.0.2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Create and store a private saved plan
+        id: plan
+        working-directory: infrastructure/environments/dev
+        env:
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          TF_DEV_INPUTS: ${{ vars.TF_DEV_INPUTS }}
+        run: |
+          umask 077
+          : "${TF_PLAN_CONTAINER:?Missing plan container}"
+          test -n "$TF_DEV_INPUTS"
+          printf '%s\n' "$TF_DEV_INPUTS" > ci.auto.tfvars.json
+          plan_dir=$(mktemp -d)
+          trap 'rm -rf "$plan_dir"; rm -f ci.auto.tfvars.json' EXIT
+          plan="$plan_dir/dev.tfplan"
+          summary=$(bash "$GITHUB_WORKSPACE/.github/scripts/terraform-plan.sh" plan "$plan")
+          blob="dev/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$GITHUB_SHA.tfplan"
+          checksum=$(sha256sum "$plan" | cut -d ' ' -f 1)
+          az storage blob upload --only-show-errors --auth-mode login --account-name "$TF_STATE_ACCOUNT" \
+            --container-name "$TF_PLAN_CONTAINER" --name "$blob" --file "$plan" --overwrite false
+          printf 'blob=%s\nchecksum=%s\n' "$blob" "$checksum" >> "$GITHUB_OUTPUT"
+          {
+            printf '### Dev deployment plan\n\nCommit: `%s`\n\n' "$GITHUB_SHA"
+            jq -r '"Create: \(.create), update: \(.update), replace: \(.replace), delete: \(.delete)."' <<< "$summary"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    needs: plan
+    if: vars.INFRA_APPLY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: infra-dev
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - name: Verify recorded GitHub approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e --arg environment "infra-dev" 'any(.[]; .state == "approved" and any(.environments[]; .name == $environment))' >/dev/null; then
+            echo "::error::No GitHub approval recorded for infra-dev."
+            exit 1
+          fi
+      - uses: actions/checkout@v4.2.2
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3.1.2
+        with:
+          terraform_version: 1.14.9
+          terraform_wrapper: false
+      - name: Verify commit still matches main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo '::error::This commit was superseded. A new plan and approval are required.'
+            exit 1
+          fi
+      - uses: azure/login@v3.0.2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Verify and apply the approved plan
+        working-directory: infrastructure/environments/dev
+        env:
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          PLAN_BLOB: ${{ needs.plan.outputs.blob }}
+          PLAN_CHECKSUM: ${{ needs.plan.outputs.checksum }}
+        run: |
+          umask 077
+          test "$PLAN_BLOB" = "dev/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$GITHUB_SHA.tfplan"
+          [[ "$PLAN_CHECKSUM" =~ ^[0-9a-f]{64}$ ]]
+          plan_dir=$(mktemp -d)
+          trap 'rm -rf "$plan_dir"' EXIT
+          plan="$plan_dir/dev.tfplan"
+          az storage blob download --only-show-errors --auth-mode login --account-name "$TF_STATE_ACCOUNT" \
+            --container-name "$TF_PLAN_CONTAINER" --name "$PLAN_BLOB" --file "$plan"
+          printf '%s  %s\n' "$PLAN_CHECKSUM" "$plan" | sha256sum --check --status
+          bash "$GITHUB_WORKSPACE/.github/scripts/terraform-plan.sh" apply "$plan"
