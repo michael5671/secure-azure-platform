@@ -83,7 +83,7 @@ PRs run without apply permissions. The infrastructure plan summary contains the 
 | 0. Repository and environment | Local repository and tool checks recorded. |
 | 1. Application and Docker | 11 Maven tests passed. Local container smoke tests verified the API, probes, and non-root runtime. |
 | 2. Azure infrastructure | Both roots passed Terraform formatting, validation, and mock-provider plan tests. Authenticated Azure plans remain pending. |
-| 3. Secure CI/CD | Workflow syntax and scanner behavior verified locally. GitHub protection settings and live approval remain pending. Trivy blocks the current image. |
+| 3. Secure CI/CD | Workflow syntax and scanner behavior verified locally. GitHub protection settings and live approval remain pending. The rebuilt application image passed the local Trivy HIGH/CRITICAL gate. |
 | 4. Cloud integration | Azure provisioning, OIDC authentication, managed identity access, and HTTPS smoke tests remain pending. |
 | 5. Operational testing | Azure logs and metrics, k6 scaling, rollback, and live drift checks remain pending. |
 | 6. Documentation and cleanup | Architecture and local setup are documented here. Deployment evidence, actual costs, and cleanup verification depend on the Azure test run. |
